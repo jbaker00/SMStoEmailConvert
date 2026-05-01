@@ -220,10 +220,10 @@ def select_email(contact: dict) -> Optional[str]:
 
 # ── Messages DB ───────────────────────────────────────────────────────────────
 
-def get_unread_messages(phone_numbers: list[str]) -> list[dict]:
+def get_recent_messages(phone_numbers: list[str], count: int) -> list[dict]:
     """
-    Query ~/Library/Messages/chat.db for unread, received messages from
-    any of the given phone/iMessage addresses.
+    Query ~/Library/Messages/chat.db for the most recent `count` received
+    messages from any of the given phone/iMessage addresses.
 
     Requires Full Disk Access granted to the calling process.
     """
@@ -231,7 +231,6 @@ def get_unread_messages(phone_numbers: list[str]) -> list[dict]:
         print(f"\n  Messages database not found: {MESSAGES_DB}")
         return []
 
-    # Open read-only so we don't interfere with Messages.app
     try:
         conn = sqlite3.connect(f"file:{MESSAGES_DB}?mode=ro", uri=True)
     except sqlite3.OperationalError as exc:
@@ -250,7 +249,7 @@ def get_unread_messages(phone_numbers: list[str]) -> list[dict]:
         normalized_targets = {normalize_phone(p) for p in phone_numbers}
 
         matching_ids: list[int] = []
-        handle_map: dict[int, str] = {}  # rowid → address string
+        handle_map: dict[int, str] = {}
 
         for h in all_handles:
             h_addr: str = h["id"]
@@ -262,7 +261,7 @@ def get_unread_messages(phone_numbers: list[str]) -> list[dict]:
         if not matching_ids:
             return []
 
-        # ── Step 2: query unread messages ───────────────────────────────────
+        # ── Step 2: fetch the last `count` received messages ────────────────
         placeholders = ",".join("?" * len(matching_ids))
         cur.execute(
             f"""
@@ -276,13 +275,13 @@ def get_unread_messages(phone_numbers: list[str]) -> list[dict]:
             LEFT JOIN message_attachment_join maj ON m.rowid = maj.message_id
             LEFT JOIN attachment a ON maj.attachment_id = a.rowid
             WHERE m.handle_id IN ({placeholders})
-              AND m.is_read  = 0
               AND m.is_from_me = 0
               AND m.text IS NOT NULL
               AND m.text != ''
-            ORDER BY m.date ASC
+            ORDER BY m.date DESC
+            LIMIT ?
             """,
-            matching_ids,
+            (*matching_ids, count),
         )
 
         messages: list[dict] = []
@@ -301,6 +300,8 @@ def get_unread_messages(phone_numbers: list[str]) -> list[dict]:
                 }
             )
 
+        # Reverse so oldest is first in the email
+        messages.reverse()
         return messages
 
     except sqlite3.OperationalError as exc:
@@ -326,22 +327,19 @@ def generate_subject(messages: list[dict], contact_name: str) -> str:
     """Build a descriptive subject line."""
     count = len(messages)
     if not messages:
-        return f"Unread messages from {contact_name}"
+        return f"Messages from {contact_name}"
 
     latest = messages[-1]["date"]
     earliest = messages[0]["date"]
 
     if count == 1:
-        return f"Unread message from {contact_name} ({latest.strftime('%b %-d')})"
+        return f"Message from {contact_name} ({latest.strftime('%b %-d')})"
 
     if earliest.date() == latest.date():
-        return (
-            f"{count} unread messages from {contact_name} "
-            f"({latest.strftime('%b %-d')})"
-        )
+        return f"{count} messages from {contact_name} ({latest.strftime('%b %-d')})"
 
     return (
-        f"{count} unread messages from {contact_name} "
+        f"{count} messages from {contact_name} "
         f"({earliest.strftime('%b %-d')} – {latest.strftime('%b %-d')})"
     )
 
@@ -349,7 +347,7 @@ def generate_subject(messages: list[dict], contact_name: str) -> str:
 def format_email_body(messages: list[dict], contact_name: str) -> str:
     """Build the plain-text email body."""
     lines = [
-        f"Unread messages from {contact_name}",
+        f"Messages from {contact_name}",
         "=" * 50,
         "",
     ]
@@ -364,7 +362,7 @@ def format_email_body(messages: list[dict], contact_name: str) -> str:
 
     lines += [
         "─" * 50,
-        f"Total: {len(messages)} unread message(s)",
+        f"Total: {len(messages)} message(s)",
         f"Forwarded by SMStoEmailConvert · {datetime.now().strftime('%B %-d, %Y at %-I:%M %p')}",
     ]
 
@@ -373,31 +371,68 @@ def format_email_body(messages: list[dict], contact_name: str) -> str:
 
 def open_mail_draft(to_address: str, contact_name: str, subject: str, body: str) -> bool:
     """
-    Create a new outgoing message in Mail.app and bring it to the front.
-    The user reviews and sends manually.
+    Save a draft to Mail.app's Drafts folder and bring Mail to the front.
+    The user opens the draft and sends manually.
     """
-    # Escape backslashes then double-quotes for AppleScript strings
     def esc(s: str) -> str:
-        return s.replace("\\", "\\\\").replace('"', '\\"')
+        s = s.replace("\\", "\\\\")
+        s = s.replace('"', '\\"')
+        s = s.replace("\r\n", "\n").replace("\r", "\n")
+        s = s.replace("\n", '" & linefeed & "')
+        return s
 
     script = f'''
 tell application "Mail"
-    set newMsg to make new outgoing message with properties {{\\
-        subject:"{esc(subject)}",\\
-        content:"{esc(body)}",\\
-        visible:true}}
+    set newMsg to make new outgoing message with properties {{subject:"{esc(subject)}", content:"{esc(body)}", visible:false}}
     tell newMsg
-        make new to recipient with properties {{\\
-            name:"{esc(contact_name)}",\\
-            address:"{esc(to_address)}"}}
+        make new to recipient with properties {{name:"{esc(contact_name)}", address:"{esc(to_address)}"}}
     end tell
+    save newMsg
     activate
 end tell
 '''
+    # DEBUG: snapshot drafts count before saving
+    count_script = '''
+tell application "Mail"
+    set total to 0
+    set output to ""
+    repeat with acct in (every account)
+        set acctName to name of acct
+        set dboxes to (every mailbox of acct whose name is "Drafts")
+        repeat with dbox in dboxes
+            set n to count of (every message of dbox)
+            set total to total + n
+            set output to output & acctName & ": " & n & " draft(s)" & linefeed
+        end repeat
+    end repeat
+    if output is "" then
+        return "NO DRAFTS MAILBOXES FOUND"
+    end if
+    return output
+end tell
+'''
+    before_out, before_err, before_code = run_applescript(count_script)
+    print(f"  [DEBUG] Mail drafts BEFORE save:")
+    if before_code != 0:
+        print(f"    AppleScript error: {before_err}")
+    else:
+        for line in before_out.splitlines():
+            print(f"    {line}")
+
     _, stderr, code = run_applescript(script)
     if code != 0:
-        print(f"\n  Error launching Mail.app: {stderr}")
+        print(f"\n  Error saving draft in Mail.app: {stderr}")
         return False
+
+    # DEBUG: snapshot drafts count after saving
+    after_out, after_err, after_code = run_applescript(count_script)
+    print(f"  [DEBUG] Mail drafts AFTER save:")
+    if after_code != 0:
+        print(f"    AppleScript error: {after_err}")
+    else:
+        for line in after_out.splitlines():
+            print(f"    {line}")
+
     return True
 
 
@@ -422,11 +457,11 @@ def main() -> None:
         sys.exit(1)
 
     # ── 2. Look up contacts ───────────────────────────────────────────────────
-    print(f"\nSearching Contacts for "{name}" …")
+    print(f'\nSearching Contacts for \u201c{name}\u201d \u2026')
     contacts = search_contacts(name)
 
     if not contacts:
-        print(f"  No contacts found matching "{name}".")
+        print(f'  No contacts found matching \u201c{name}\u201d.')
         sys.exit(1)
 
     contact = select_contact(contacts)
@@ -448,17 +483,27 @@ def main() -> None:
         print("  No email address selected. Exiting.")
         sys.exit(0)
 
-    # ── 5. Fetch unread messages ──────────────────────────────────────────────
-    print(f"\nQuerying Messages for unread texts from {', '.join(phones)} …")
-    messages = get_unread_messages(phones)
+    # ── 5. How many messages to include ──────────────────────────────────────
+    raw_count = input("\nHow many recent messages to include? [default: 10]: ").strip()
+    try:
+        msg_count = int(raw_count) if raw_count else 10
+        if msg_count < 1:
+            raise ValueError
+    except ValueError:
+        print("  Invalid number — using 10.")
+        msg_count = 10
+
+    # ── 6. Fetch messages ─────────────────────────────────────────────────────
+    print(f"\nQuerying Messages for the last {msg_count} from {', '.join(phones)} …")
+    messages = get_recent_messages(phones, msg_count)
 
     if not messages:
-        print(f"  No unread messages found from {contact['name']}.")
+        print(f"  No messages found from {contact['name']}.")
         print("  (If you expected messages, check Full Disk Access — see README.md)")
         sys.exit(0)
 
-    # ── 6. Preview ────────────────────────────────────────────────────────────
-    print(f"\nFound {len(messages)} unread message(s):\n")
+    # ── 7. Preview ────────────────────────────────────────────────────────────
+    print(f"\nFound {len(messages)} message(s):\n")
     print_separator()
     for msg in messages:
         ts = msg["date"].strftime("%m/%d  %I:%M %p")
@@ -468,7 +513,7 @@ def main() -> None:
         print(f"  {ts}  {preview}")
     print_separator()
 
-    # ── 7. Confirm ────────────────────────────────────────────────────────────
+    # ── 8. Confirm ────────────────────────────────────────────────────────────
     print(f"\n  To:      {contact['name']} <{email}>")
     subject = generate_subject(messages, contact["name"])
     print(f"  Subject: {subject}")
@@ -479,11 +524,11 @@ def main() -> None:
         print("Cancelled.")
         sys.exit(0)
 
-    # ── 8. Compose & open draft ───────────────────────────────────────────────
+    # ── 9. Compose & open draft ───────────────────────────────────────────────
     body = format_email_body(messages, contact["name"])
 
     if open_mail_draft(email, contact["name"], subject, body):
-        print("\n  Draft opened in Mail.app — review and send when ready.")
+        print("\n  Draft saved to Mail.app — check your Drafts folder, then review and send.")
     else:
         # Fallback: dump to stdout so nothing is lost
         print("\n  Could not open Mail.app. Here is the email content:\n")
